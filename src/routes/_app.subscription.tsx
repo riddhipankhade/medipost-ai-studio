@@ -1,5 +1,51 @@
+/**
+ * src/routes/_app.subscription.tsx — Cashfree
+ *
+ * ─────────────────────────────────────────────────────────────────────────────
+ * WHAT CHANGED FROM THE PAYU VERSION
+ *
+ * Everything below the checkout call is untouched: plan cards, voucher UI,
+ * cancel dialog, current-plan banner, GTM events, copy. Only the payment
+ * mechanism is swapped.
+ *
+ *   PayU                                  Cashfree
+ *   ────────────────────────────────────  ──────────────────────────────────
+ *   jssdk.payu.in/bolt/bolt.min.js        sdk.cashfree.com/js/v3/cashfree.js
+ *   window.bolt.launch({ 20 fields })     cashfree.subscriptionsCheckout({ 1 })
+ *   createPayUHash                        createCashfreeSubscription
+ *   verifyPayUPayment (reverse hash)      verifyCashfreeSubscription (API read)
+ *   responseHandler callback              promise + return_url + webhook
+ *
+ * ─────────────────────────────────────────────────────────────────────────────
+ * THREE WAYS A PAYMENT CAN COME BACK, AND WHY ALL THREE ARE HANDLED
+ *
+ * 1. The modal promise resolves — the normal desktop path.
+ * 2. The browser is redirected to return_url with ?cf_sub=... — happens when
+ *    the modal can't be used (in-app browsers, some mobile webviews). The
+ *    mount effect below picks this up.
+ * 3. Neither — the customer approves in GPay and never comes back. Only the
+ *    server-side webhook saves this one. It is the single most common way
+ *    PayU payments went missing, so the UI deliberately does not treat its
+ *    own callback as the source of truth.
+ *
+ * ─────────────────────────────────────────────────────────────────────────────
+ * WHY ACTIVATION CAN BE "PENDING"
+ *
+ * A UPI AutoPay mandate goes INITIALIZED -> BANK_APPROVAL_PENDING -> ACTIVE.
+ * The customer's money moves at the first step; the bank confirms the mandate
+ * at the last, usually within a minute. So right after checkout the server may
+ * legitimately answer "paid, mandate not confirmed yet". We poll rather than
+ * showing a failure, because telling someone a payment failed when it didn't
+ * is worse than making them wait ten seconds.
+ *
+ * STATUS: NOT DEPLOYED, NOT VERIFIED.
+ *
+ * PREREQUISITE: medipostai.com must be whitelisted in the Cashfree dashboard
+ * (Developers -> Payment Gateway -> Whitelisting) or the SDK refuses to open.
+ */
+
 import { createFileRoute } from "@tanstack/react-router";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { toast } from "sonner";
 import { Check, Zap, Crown, Building2, Loader2, Tag, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -16,7 +62,11 @@ import {
 import { SpotlightCard } from "@/components/landing/spotlight-card";
 import { ShineSweep, GlowHalo } from "@/components/landing/shine-sweep";
 import { cn } from "@/lib/utils";
-import { createPayUHash, verifyPayUPayment, cancelSubscription } from "@/lib/api/payment.functions";
+import {
+  createCashfreeSubscription,
+  verifyCashfreeSubscription,
+  cancelSubscription,
+} from "@/lib/api/payment.functions.cashfree";
 import { validateVoucher } from "@/lib/api/voucher.functions";
 import { useSubscription } from "@/lib/use-subscription";
 import { growthButtonLabel, GROWTH_TRIAL_SUPPORTING_TEXT } from "@/lib/growth-trial-copy";
@@ -38,30 +88,47 @@ export const Route = createFileRoute("/_app/subscription")({
   component: SubscriptionPage,
 });
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Cashfree JS SDK
+// ─────────────────────────────────────────────────────────────────────────────
+
 declare global {
   interface Window {
-    bolt?: {
-      launch: (
-        params: Record<string, string>,
-        handlers: {
-          responseHandler: (bolt: { response: Record<string, string> }) => void;
-          catchException: (bolt: { message: string }) => void;
-          catchExceptionHandler: (bolt: { message: string }) => void;
-        }
-      ) => void;
+    Cashfree?: (config: { mode: "sandbox" | "production" }) => {
+      subscriptionsCheckout: (opts: {
+        subsSessionId: string;
+        redirectTarget?: "_self" | "_blank" | "_top" | "_modal" | HTMLElement;
+      }) => Promise<{
+        error?: { message?: string };
+        redirect?: boolean;
+        paymentDetails?: { paymentMessage?: string };
+      }>;
     };
   }
 }
 
-function loadBoltScript(): Promise<void> {
+const CASHFREE_SDK_URL = "https://sdk.cashfree.com/js/v3/cashfree.js";
+
+function loadCashfreeSdk(): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (window.bolt) { resolve(); return; }
-    const existing = document.querySelector('script[src*="bolt.min.js"]');
-    if (existing) { resolve(); return; }
+    if (window.Cashfree) { resolve(); return; }
+
+    const existing = document.querySelector<HTMLScriptElement>(
+      `script[src="${CASHFREE_SDK_URL}"]`
+    );
+    if (existing) {
+      // Another call is already loading it — wait for that one rather than
+      // injecting a second copy.
+      existing.addEventListener("load", () => resolve());
+      existing.addEventListener("error", () => reject(new Error("Failed to load Cashfree SDK")));
+      return;
+    }
+
     const script = document.createElement("script");
-    script.src = "https://jssdk.payu.in/bolt/bolt.min.js";
+    script.src    = CASHFREE_SDK_URL;
+    script.async  = true;
     script.onload = () => resolve();
-    script.onerror = () => reject(new Error("Failed to load PayU Bolt SDK"));
+    script.onerror = () => reject(new Error("Failed to load Cashfree SDK"));
     document.body.appendChild(script);
   });
 }
@@ -140,6 +207,7 @@ function SubscriptionPage() {
   const queryClient             = useQueryClient();
   const [payingPlan, setPaying] = useState<string | null>(null);
   const [userId, setUserId]     = useState<string | undefined>(undefined);
+  const [confirming, setConfirming] = useState(false);
 
   const [voucherInput,    setVoucherInput]   = useState("");
   const [applyingVoucher, setApplyingVoucher] = useState(false);
@@ -147,6 +215,10 @@ function SubscriptionPage() {
 
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
   const [cancelling,       setCancelling]       = useState(false);
+
+  // Guards against the return-url effect and the modal promise both confirming
+  // the same checkout.
+  const confirmedRef = useRef<string | null>(null);
 
   useEffect(() => {
     supabase.auth.getUser().then(({ data }) => setUserId(data.user?.id));
@@ -163,6 +235,100 @@ function SubscriptionPage() {
   const isCancelled       = !!sub?.canceled_at;
   const canCancel         = isPaid && !!sub?.auto_renew && !isCancelled;
   const currentPlanName   = isPaid ? sub?.plan : "starter";
+
+  // ───────────────────────────────────────────────────────────────────────────
+  // Confirmation, with polling for the BANK_APPROVAL_PENDING window
+  // ───────────────────────────────────────────────────────────────────────────
+
+  async function confirmSubscription(
+    subscriptionId: string,
+    opts: { voucherCode?: string; startTrial?: boolean; planKey?: string } = {},
+  ) {
+    if (confirmedRef.current === subscriptionId) return;
+    confirmedRef.current = subscriptionId;
+
+    setConfirming(true);
+
+    // Up to ~30s. UPI AutoPay mandates normally confirm within a minute, and
+    // the webhook is the backstop if the customer closes the tab first.
+    const MAX_ATTEMPTS = 10;
+    const DELAY_MS     = 3000;
+
+    try {
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        const result = await verifyCashfreeSubscription({
+          data: { subscriptionId, voucherCode: opts.voucherCode },
+        });
+
+        if (result.success) {
+          if (opts.planKey === "growth") {
+            pushEvent("started_growth_plan", {
+              plan_name: "Growth Plan",
+              value:     opts.startTrial ? 1 : 499,
+              currency:  "INR",
+            });
+          }
+
+          if (!result.alreadyProcessed) {
+            toast.success(
+              opts.startTrial
+                ? "Trial started! You'll be charged ₹499 automatically after 7 days."
+                : "Plan activated — welcome aboard."
+            );
+          }
+
+          setAppliedVoucher(null);
+          queryClient.invalidateQueries({ queryKey: ["subscription", userId] });
+          return;
+        }
+
+        if (!result.pending) {
+          toast.error(result.message ?? "Payment was not completed.");
+          return;
+        }
+
+        if (attempt < MAX_ATTEMPTS) {
+          await new Promise((r) => setTimeout(r, DELAY_MS));
+        }
+      }
+
+      // Still pending after 30s. The payment is NOT lost — the webhook will
+      // apply it server-side. Say so plainly instead of implying failure.
+      toast.info(
+        "Your bank is still confirming the mandate. This can take a few minutes — " +
+        "your plan will activate automatically, no need to pay again."
+      );
+      queryClient.invalidateQueries({ queryKey: ["subscription", userId] });
+    } catch (e: any) {
+      // Never surface a provider or parser error to a customer.
+      console.error("[subscription] confirm failed:", e?.message ?? e);
+      toast.error("We couldn't confirm your payment just yet. Please refresh in a minute.");
+    } finally {
+      setConfirming(false);
+      setPaying(null);
+    }
+  }
+
+  // Return-url path: Cashfree sends the customer back to
+  // /subscription?cf_sub=<subscription_id> when the modal can't be used.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const cfSub  = params.get("cf_sub");
+    if (!cfSub) return;
+
+    // Clean the URL so a refresh doesn't re-trigger this.
+    params.delete("cf_sub");
+    const clean = params.toString();
+    window.history.replaceState(
+      {}, "",
+      window.location.pathname + (clean ? `?${clean}` : "")
+    );
+
+    confirmSubscription(cfSub);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // ───────────────────────────────────────────────────────────────────────────
 
   async function handleCancelSubscription() {
     setCancelling(true);
@@ -210,6 +376,10 @@ function SubscriptionPage() {
     return { original: plan.price, final: plan.price, discounted: false };
   }
 
+  // ───────────────────────────────────────────────────────────────────────────
+  // Checkout
+  // ───────────────────────────────────────────────────────────────────────────
+
   async function handleUpgrade(planKey: string, startTrial = false) {
     setPaying(planKey);
     try {
@@ -217,90 +387,44 @@ function SubscriptionPage() {
         ? appliedVoucher.code
         : undefined;
 
-      const params = await createPayUHash({ data: { planKey, voucherCode, startTrial } });
-      await loadBoltScript();
-      if (!window.bolt) throw new Error("PayU Bolt SDK not available. Please try again.");
+      const params = await createCashfreeSubscription({
+        data: { planKey, voucherCode, startTrial },
+      });
 
-      const onBoltException = (bolt: { message: string }) => {
-        toast.error(bolt.message ?? "Payment error. Please try again.");
-        setPaying(null);
-      };
+      await loadCashfreeSdk();
+      if (!window.Cashfree) throw new Error("Cashfree SDK not available. Please try again.");
 
-      window.bolt.launch(
-        {
-          key:         params.key,
-          txnid:       params.txnid,
-          amount:      params.amount,
-          productinfo: params.productinfo,
-          firstname:   params.firstname,
-          email:       params.email,
-          phone:       params.phone,
-          hash:        params.hash,
-          surl:        `${window.location.origin}/subscription`,
-          furl:        `${window.location.origin}/subscription`,
-          udf1: "", udf2: "", udf3: "", udf4: "", udf5: "",
-          si:         params.si,
-          si_details: params.si_details,
-        },
-        {
-          responseHandler: async (bolt) => {
-            console.log("PayU full response:", JSON.stringify(bolt.response));
-            try {
-              const r = bolt.response ?? {};
-              const txnStatus = (r.txnStatus ?? "").toUpperCase();
-              if (r.status === "success" && txnStatus !== "CANCEL") {
-                try {
-                  await verifyPayUPayment({
-                    data: {
-                      planKey,
-                      voucherCode,
-                      startTrial,
-                      txnid:       r.txnid,
-                      status:      r.status,
-                      amount:      r.amount,
-                      productinfo: r.productinfo,
-                      firstname:   r.firstname,
-                      email:       r.email,
-                      mihpayid:    r.mihpayid ?? "",
-                      hash:        r.hash,
-                      subId:       r.sub_id ?? r.subId ?? "",
-                    },
-                  });
-                  if (planKey === "growth") {
-                    pushEvent("started_growth_plan", {
-                      plan_name: "Growth Plan",
-                      value: parseFloat(r.amount) || 499,
-                      currency: "INR",
-                    });
-                  }
-                  toast.success(
-                    startTrial
-                      ? "Trial started! You'll be charged ₹499 automatically after 7 days."
-                      : "Plan activated! Welcome to " +
-                        planKey.charAt(0).toUpperCase() + planKey.slice(1).replace("_", " ") + "."
-                  );
-                  setAppliedVoucher(null);
-                  queryClient.invalidateQueries({ queryKey: ["subscription", userId] });
-                } catch (e: any) {
-                  toast.error(e?.message ?? "Verification failed. Contact support.");
-                }
-              } else if (txnStatus === "CANCEL") {
-                toast.info("Payment cancelled.");
-              } else if (r.status === "failure" || txnStatus === "FAILED") {
-                toast.error("Payment failed. Please try again.");
-              } else {
-                toast.info("Payment was not completed.");
-              }
-            } finally {
-              setPaying(null);
-            }
-          },
-          catchException: onBoltException,
-          catchExceptionHandler: onBoltException,
-        }
-      );
+      const cashfree = window.Cashfree({ mode: params.mode as "sandbox" | "production" });
+
+      // _modal keeps the customer on this page, so the promise below tells us
+      // when they are done. If Cashfree can't open a modal (in-app browsers)
+      // it redirects to return_url instead and result.redirect is true — the
+      // mount effect handles that case.
+      const result = await cashfree.subscriptionsCheckout({
+        subsSessionId:  params.subscriptionSessionId,
+        redirectTarget: "_modal",
+      });
+
+      if (result?.redirect) {
+        // Customer is being sent to return_url. Nothing to do here; keep the
+        // spinner up until the browser navigates.
+        return;
+      }
+
+      if (result?.error) {
+        // Covers "customer closed the modal" as well as genuine errors, so
+        // never claim the payment failed — check with the server instead.
+        console.warn("[subscription] checkout closed or errored:", result.error);
+        await confirmSubscription(params.subscriptionId, { voucherCode, startTrial, planKey });
+        return;
+      }
+
+      // paymentDetails present, or modal completed. Either way the server
+      // decides whether it counts.
+      await confirmSubscription(params.subscriptionId, { voucherCode, startTrial, planKey });
     } catch (err: any) {
-      toast.error(err?.message ?? "Could not initiate payment. Please try again.");
+      console.error("[subscription] upgrade failed:", err?.message ?? err);
+      toast.error(err?.message ?? "Could not start checkout. Please try again.");
       setPaying(null);
     }
   }
@@ -313,6 +437,15 @@ function SubscriptionPage() {
           Choose the plan that works for your practice. Upgrade when it grows.
         </p>
       </div>
+
+      {confirming && (
+        <div className="mb-6 rounded-xl border border-primary/30 bg-primary/5 p-4 flex items-center gap-3">
+          <Loader2 className="h-4 w-4 animate-spin text-primary shrink-0" />
+          <p className="text-sm">
+            Confirming your payment with the bank. Please don't close this page.
+          </p>
+        </div>
+      )}
 
       {/* Current plan banner */}
       {!isLoading && sub && (
@@ -534,7 +667,7 @@ function SubscriptionPage() {
                     )}
                     variant={plan.popular ? "default" : "outline"}
                     onClick={() => handleUpgrade(plan.key, trialEligible)}
-                    disabled={!!payingPlan || isLoading}
+                    disabled={!!payingPlan || isLoading || confirming}
                   >
                     {plan.popular && <ShineSweep />}
                     {isPaying ? (
