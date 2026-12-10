@@ -1,34 +1,40 @@
 /**
  * src/routes/api/cashfree-webhook.ts
  *
- * Replaces src/routes/api/payu-webhook.ts
- *
  * Cashfree posts here for every subscription event: mandate authorisation,
  * mandate status changes, and each scheduled renewal charge.
  *
- * This is the server-side source of truth for activation. It exists for the
- * same reason the PayU one did — a customer who pays in their UPI app and
- * never returns to the browser must still get what they paid for.
+ * ─────────────────────────────────────────────────────────────────────────────
+ * WHY THIS FILE WAS REWRITTEN
+ *
+ * The first version used h3's `defineEventHandler` as a default export, copied
+ * from the existing payu-webhook.ts. That pattern does NOT register a route in
+ * TanStack Start 1.169. The route generator only picks up files that export a
+ * `Route` created by `createFileRoute`, so the file compiled cleanly, the build
+ * went green, and the endpoint returned 404.
+ *
+ * Verified the same way for /api/payu-webhook in production: also 404, and
+ * neither route appears in routeTree.gen.ts. That webhook has never worked.
+ *
+ * Correct shape per TanStack Start docs (Server Routes guide):
+ *
+ *   createFileRoute('/api/path')({ server: { handlers: { POST: fn } } })
+ *
+ * Handlers receive a standard Web `Request` and return a `Response`.
  *
  * ─────────────────────────────────────────────────────────────────────────────
  * THE ONE THING THAT WILL SILENTLY BREAK THIS
  *
- * The signature is computed over `timestamp + RAW BODY`. The raw body means
- * the exact bytes Cashfree sent. If anything parses the JSON and re-serialises
- * it before we hash — different whitespace, different key order — the
- * signature will never match and every webhook will be rejected with a 401
- * that looks like a wrong secret.
- *
- * So: readRawBody FIRST, verify, and only then JSON.parse.
+ * The signature is computed over `timestamp + RAW BODY` — the exact bytes
+ * Cashfree sent. `request.text()` gives us those bytes. Parsing the JSON and
+ * re-serialising it would change whitespace and key order, and the signature
+ * would never match. So: read text, verify, then parse.
  *
  * ─────────────────────────────────────────────────────────────────────────────
  * REGISTER IN THE CASHFREE DASHBOARD
- *   Developers → Subscriptions → Webhooks → Add Webhook Endpoint
- *   URL:     https://www.medipostai.com/api/cashfree-webhook
+ *   Developers -> Subscriptions -> Webhooks -> Add Webhook Endpoint
+ *   URL:     https://<host>/api/cashfree-webhook
  *   Version: 2026-01-01
- *
- * Registering the endpoint is what generates the webhook secret. Copy it into
- * CASHFREE_WEBHOOK_SECRET in Vercel. Do this in the Test environment first.
  *
  * Subscribe to at least:
  *   SUBSCRIPTION_AUTH_STATUS
@@ -37,74 +43,83 @@
  *   SUBSCRIPTION_PAYMENT_FAILED
  */
 
-import { defineEventHandler, readRawBody, getRequestHeaders, setResponseStatus } from "h3";
+import { createFileRoute } from "@tanstack/react-router";
 import {
   handleCashfreeWebhook,
   verifyCashfreeWebhookSignature,
   webhookTimestampIsFresh,
 } from "@/lib/api/payment.functions.cashfree";
 
-export default defineEventHandler(async (event) => {
-  // 1. Raw bytes, before anything can touch them.
-  const rawBody = (await readRawBody(event, "utf8")) ?? "";
+export const Route = createFileRoute("/api/cashfree-webhook")({
+  server: {
+    handlers: {
+      /**
+       * GET exists purely so the endpoint can be proved reachable without
+       * sending a signed payload. It touches nothing and returns no data.
+       * Useful for confirming the route registered at all — which is the bug
+       * that bit us the first time round.
+       */
+      GET: async () =>
+        Response.json({ ok: true, endpoint: "cashfree-webhook", method: "GET" }),
 
-  if (!rawBody) {
-    console.error("[cashfree-webhook] Empty body.");
-    setResponseStatus(event, 400);
-    return "empty body";
-  }
+      POST: async ({ request }) => {
+        // 1. Raw bytes, before anything can touch them.
+        const rawBody = await request.text();
 
-  const headers   = getRequestHeaders(event);
-  const signature = String(headers["x-webhook-signature"] ?? "");
-  const timestamp = String(headers["x-webhook-timestamp"] ?? "");
+        if (!rawBody) {
+          console.error("[cashfree-webhook] Empty body.");
+          return new Response("empty body", { status: 400 });
+        }
 
-  // 2. Reject anything unsigned or stale BEFORE parsing. This payload decides
-  //    paid access, so an unverified one is never processed.
-  if (!verifyCashfreeWebhookSignature(rawBody, signature, timestamp)) {
-    console.error(
-      `[cashfree-webhook][SIGNATURE_REJECTED] timestamp=${timestamp} ` +
-      `bodyLength=${rawBody.length}`
-    );
-    // 401 rather than 200: a signature failure means either a misconfigured
-    // secret or a forged request, and both should be loud.
-    setResponseStatus(event, 401);
-    return "invalid signature";
-  }
+        const signature = request.headers.get("x-webhook-signature") ?? "";
+        const timestamp = request.headers.get("x-webhook-timestamp") ?? "";
 
-  if (!webhookTimestampIsFresh(timestamp)) {
-    console.error(`[cashfree-webhook][REPLAY_REJECTED] timestamp=${timestamp}`);
-    setResponseStatus(event, 401);
-    return "stale timestamp";
-  }
+        // 2. Reject anything unsigned or stale BEFORE parsing. This payload
+        //    decides paid access, so an unverified one is never processed.
+        if (!verifyCashfreeWebhookSignature(rawBody, signature, timestamp)) {
+          console.error(
+            `[cashfree-webhook][SIGNATURE_REJECTED] timestamp=${timestamp} ` +
+            `bodyLength=${rawBody.length}`
+          );
+          // 401 rather than 200: a signature failure means either a
+          // misconfigured secret or a forged request. Both should be loud.
+          return new Response("invalid signature", { status: 401 });
+        }
 
-  // 3. Now it is safe to parse.
-  let payload: any;
-  try {
-    payload = JSON.parse(rawBody);
-  } catch {
-    console.error("[cashfree-webhook] Signature valid but body is not JSON.");
-    setResponseStatus(event, 400);
-    return "invalid json";
-  }
+        if (!webhookTimestampIsFresh(timestamp)) {
+          console.error(`[cashfree-webhook][REPLAY_REJECTED] timestamp=${timestamp}`);
+          return new Response("stale timestamp", { status: 401 });
+        }
 
-  const type = String(payload?.type ?? "unknown");
+        // 3. Now it is safe to parse.
+        let payload: any;
+        try {
+          payload = JSON.parse(rawBody);
+        } catch {
+          console.error("[cashfree-webhook] Signature valid but body is not JSON.");
+          return new Response("invalid json", { status: 400 });
+        }
 
-  try {
-    const result = await handleCashfreeWebhook(payload);
+        const type = String(payload?.type ?? "unknown");
 
-    console.log(
-      `[cashfree-webhook] type=${type} result=${result.handled}` +
-      ("reason" in result ? ` reason=${result.reason}` : "")
-    );
+        try {
+          const result = await handleCashfreeWebhook(payload);
 
-    // 200 so Cashfree stops retrying. The handler is idempotent, so a retry
-    // would be harmless, just noisy.
-    return "OK";
-  } catch (e: any) {
-    // A genuine server-side failure (database down, for instance). Return 500
-    // so Cashfree retries and the event is not lost.
-    console.error(`[cashfree-webhook][HANDLER_ERROR] type=${type}:`, e?.message ?? e);
-    setResponseStatus(event, 500);
-    return "handler error";
-  }
+          console.log(
+            `[cashfree-webhook] type=${type} result=${result.handled}` +
+            ("reason" in result ? ` reason=${result.reason}` : "")
+          );
+
+          // 200 so Cashfree stops retrying. The handler is idempotent, so a
+          // retry would be harmless, just noisy.
+          return new Response("OK", { status: 200 });
+        } catch (e: any) {
+          // A genuine server-side failure (database down, for instance).
+          // Return 500 so Cashfree retries and the event is not lost.
+          console.error(`[cashfree-webhook][HANDLER_ERROR] type=${type}:`, e?.message ?? e);
+          return new Response("handler error", { status: 500 });
+        }
+      },
+    },
+  },
 });
