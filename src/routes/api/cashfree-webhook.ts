@@ -59,8 +59,31 @@ export const Route = createFileRoute("/api/cashfree-webhook")({
        * Useful for confirming the route registered at all — which is the bug
        * that bit us the first time round.
        */
-      GET: async () =>
-        Response.json({ ok: true, endpoint: "cashfree-webhook", method: "GET" }),
+      GET: async () => {
+        const isProd = process.env.CASHFREE_ENV === "production";
+
+        // In production, report nothing but liveness. Outside production,
+        // report WHETHER each variable is set — never its value — so a
+        // missing secret shows up here instead of as a mystery checkout
+        // failure. Booleans and lengths only.
+        if (isProd) {
+          return Response.json({ ok: true, endpoint: "cashfree-webhook" });
+        }
+
+        const present = (v?: string) => ({ set: !!v, length: v?.length ?? 0 });
+
+        return Response.json({
+          ok:       true,
+          endpoint: "cashfree-webhook",
+          env:      process.env.CASHFREE_ENV ?? "(unset — defaults to sandbox)",
+          config: {
+            CASHFREE_CLIENT_ID:      present(process.env.CASHFREE_CLIENT_ID),
+            CASHFREE_CLIENT_SECRET:  present(process.env.CASHFREE_CLIENT_SECRET),
+            CASHFREE_WEBHOOK_SECRET: present(process.env.CASHFREE_WEBHOOK_SECRET),
+            APP_URL:                 present(process.env.VITE_APP_URL ?? process.env.APP_URL),
+          },
+        });
+      },
 
       POST: async ({ request }) => {
         // 1. Raw bytes, before anything can touch them.
