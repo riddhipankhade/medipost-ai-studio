@@ -72,10 +72,22 @@ export const Route = createFileRoute("/api/cashfree-webhook")({
 
         const present = (v?: string) => ({ set: !!v, length: v?.length ?? 0 });
 
+        // NEVER echo an environment variable's raw value, not even one that
+        // "should" only ever hold a keyword. An earlier version of this
+        // endpoint printed CASHFREE_ENV verbatim, and when a secret key was
+        // pasted into that variable by mistake the endpoint served it
+        // publicly. Report only which of the two expected values it matches.
+        const rawEnv = process.env.CASHFREE_ENV;
+        const envStatus =
+          rawEnv === "production" ? "production"
+          : rawEnv === "sandbox"  ? "sandbox"
+          : !rawEnv               ? "unset (defaults to sandbox)"
+          : "INVALID — not 'sandbox' or 'production'; defaulting to sandbox";
+
         return Response.json({
           ok:       true,
           endpoint: "cashfree-webhook",
-          env:      process.env.CASHFREE_ENV ?? "(unset — defaults to sandbox)",
+          env:      envStatus,
           config: {
             CASHFREE_CLIENT_ID:      present(process.env.CASHFREE_CLIENT_ID),
             CASHFREE_CLIENT_SECRET:  present(process.env.CASHFREE_CLIENT_SECRET),
