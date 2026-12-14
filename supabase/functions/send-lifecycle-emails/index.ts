@@ -436,7 +436,20 @@ async function creditCap(): Promise<Candidate[]> {
 // Sending
 // ─────────────────────────────────────────────────────────────────────────────
 
+/**
+ * When set, every email is redirected to this address instead of the real
+ * recipient, with the intended recipient shown in the subject.
+ *
+ * This exists because a dry run proves the targeting is right but says nothing
+ * about whether the email itself renders — layout, greeting, button links. Use
+ * it to send yourself one of each before any customer sees them.
+ */
+const TEST_RECIPIENT = Deno.env.get("LIFECYCLE_TEST_RECIPIENT")?.trim() || null;
+
 async function send(c: Candidate): Promise<{ ok: boolean; id?: string; error?: string }> {
+  const to      = TEST_RECIPIENT ?? c.email;
+  const subject = TEST_RECIPIENT ? `[TEST -> ${c.email}] ${c.subject}` : c.subject;
+
   try {
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
@@ -446,8 +459,8 @@ async function send(c: Candidate): Promise<{ ok: boolean; id?: string; error?: s
       },
       body: JSON.stringify({
         from:     FROM,
-        to:       [c.email],
-        subject:  c.subject,
+        to:       [to],
+        subject,
         html:     c.bodyHtml,
         reply_to: SUPPORT_EMAIL,
       }),
@@ -525,7 +538,11 @@ Deno.serve(async (_req) => {
             .eq("email_type", c.type)
             .eq("dedupe_key", c.dedupeKey);
         }
-        console.log(`[lifecycle] sent ${c.type} -> ${c.email}`);
+        console.log(
+          TEST_RECIPIENT
+            ? `[lifecycle][TEST] ${c.type} intended for ${c.email}, redirected to ${TEST_RECIPIENT}`
+            : `[lifecycle] sent ${c.type} -> ${c.email}`
+        );
       } else {
         failed++;
         // Release the claim so a later run can retry a transient failure.
