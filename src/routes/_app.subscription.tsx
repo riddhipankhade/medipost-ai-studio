@@ -396,14 +396,69 @@ function SubscriptionPage() {
 
       const cashfree = window.Cashfree({ mode: params.mode as "sandbox" | "production" });
 
-      // _modal keeps the customer on this page, so the promise below tells us
-      // when they are done. If Cashfree can't open a modal (in-app browsers)
-      // it redirects to return_url instead and result.redirect is true — the
-      // mount effect handles that case.
-      const result = await cashfree.subscriptionsCheckout({
-        subsSessionId:  params.subscriptionSessionId,
-        redirectTarget: "_modal",
-      });
+      // Checkout target depends on where we are running.
+      //
+      // Browser  -> "_modal". Keeps the customer on this page and the promise
+      //             below tells us when they are done.
+      //
+      // Capacitor-> "_self". The modal does not work inside the Android/iOS
+      //             WebView: observed in production on 12 Dec, the subscription
+      //             was created correctly but the checkout page reported
+      //             "subs_session_id is not present or is invalid", twice.
+      //             The session never reached Cashfree's page.
+      //
+      //             With "_self" the WebView navigates to the checkout
+      //             directly. If Capacitor hands the external URL to the system
+      //             browser instead, the customer still pays and the webhook
+      //             activates them server-side, so the flow completes either
+      //             way — they just need to return to the app and refresh.
+      const isNative = Boolean((window as any).Capacitor?.isNativePlatform?.());
+
+      // ── TEMPORARY DIAGNOSTIC — remove once the native checkout works ──────
+      //
+      // The Android app reports "subs_session_id is not present or is invalid"
+      // while the same code works in a desktop browser. The subscription IS
+      // created server-side (confirmed in the Cashfree dashboard), so the
+      // failure is in handing the session to the SDK inside the WebView.
+      //
+      // USB debugging is not available here, so this reports the state to the
+      // screen instead. alert() is deliberate: it is the one thing guaranteed
+      // to be visible and screenshot-able inside a Capacitor WebView.
+      const diag = (stage: string, extra?: unknown) => {
+        if (!isNative) return;
+        const cap = (window as any).Capacitor;
+        const lines = [
+          `STAGE: ${stage}`,
+          `platform: ${cap?.getPlatform?.() ?? "unknown"}`,
+          `sdkLoaded: ${Boolean((window as any).Cashfree)}`,
+          `mode: ${params.mode}`,
+          `sessionLen: ${params.subscriptionSessionId?.length ?? 0}`,
+          `sessionHead: ${String(params.subscriptionSessionId).slice(0, 18)}`,
+          `subId: ${params.subscriptionId}`,
+          `origin: ${window.location.origin}`,
+          extra !== undefined ? `result: ${JSON.stringify(extra)?.slice(0, 500)}` : "",
+        ].filter(Boolean);
+        // eslint-disable-next-line no-alert
+        alert(lines.join("\n"));
+      };
+
+      diag("before subscriptionsCheckout");
+
+      let result: any;
+      try {
+        result = await cashfree.subscriptionsCheckout({
+          subsSessionId:  params.subscriptionSessionId,
+          redirectTarget: isNative ? "_self" : "_modal",
+        });
+        diag("after subscriptionsCheckout", result);
+      } catch (sdkErr: any) {
+        diag("subscriptionsCheckout THREW", {
+          message: sdkErr?.message ?? String(sdkErr),
+          name:    sdkErr?.name,
+        });
+        throw sdkErr;
+      }
+      // ── end temporary diagnostic ─────────────────────────────────────────
 
       if (result?.redirect) {
         // Customer is being sent to return_url. Nothing to do here; keep the
