@@ -120,11 +120,27 @@ function layout(opts: {
   showUnsubscribe: boolean;
   userId: string;
 }): string {
+  // TODO: replace with ${APP_URL}/unsubscribe?u=... once that page exists and
+  // sets profiles.lifecycle_emails_opted_out_at. Until then this is a mailto,
+  // because a link to a page that 404s is worse than no link: the reader
+  // concludes there is no way out and presses "spam" instead, which damages
+  // delivery of the billing emails that genuinely matter.
+  //
+  // Styled with an underline and a darker colour on purpose. In the first test
+  // send it rendered the same grey as the surrounding text and did not read as
+  // clickable at all.
+  const unsubscribeHref =
+    `mailto:${SUPPORT_EMAIL}` +
+    `?subject=${encodeURIComponent("Unsubscribe from tips and reminders")}` +
+    `&body=${encodeURIComponent(
+      `Please stop sending me tips and reminders.\n\nAccount reference: ${opts.userId}\n`
+    )}`;
+
   const unsubscribe = opts.showUnsubscribe
     ? `<p style="margin:28px 0 0;font-size:12px;color:#8a8f98;line-height:1.6">
          You're getting this because you have a Medipost AI account.
-         <a href="${APP_URL}/unsubscribe?u=${encodeURIComponent(opts.userId)}"
-            style="color:#8a8f98">Unsubscribe from tips and reminders</a>.
+         <a href="${unsubscribeHref}"
+            style="color:#5b6168;text-decoration:underline">Unsubscribe from tips and reminders</a>.
          This won't affect billing or account emails.
        </p>`
     : "";
