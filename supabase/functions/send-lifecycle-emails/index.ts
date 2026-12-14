@@ -54,7 +54,15 @@ const SUPABASE_URL              = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const RESEND_API_KEY            = Deno.env.get("RESEND_API_KEY")!;
 const APP_URL                   = Deno.env.get("APP_URL") ?? "https://www.medipostai.com";
-const FROM                      = Deno.env.get("LIFECYCLE_FROM") ?? "Medipost AI <onboarding@resend.dev>";
+// Reuse the sender the welcome email already uses. A second "from" address on
+// the same domain builds its own reputation from zero with the mail providers,
+// so everything Medipost sends should come from one address unless there is a
+// reason not to. LIFECYCLE_FROM exists only as an override.
+const FROM = (
+  Deno.env.get("LIFECYCLE_FROM") ??
+  Deno.env.get("RESEND_FROM_EMAIL") ??
+  "Medipost AI <noreply@medipostai.com>"
+).trim();
 const LIVE                      = Deno.env.get("LIFECYCLE_EMAILS_LIVE") === "true";
 
 const SUPPORT_EMAIL     = "medipost.ai.26@gmail.com";
