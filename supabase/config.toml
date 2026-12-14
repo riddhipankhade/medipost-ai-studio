@@ -67,3 +67,8 @@ entrypoint = "./functions/process-renewals/index.ts"
 enabled = true
 verify_jwt = false
 entrypoint = "./functions/process-renewals-cashfree/index.ts"
+
+[functions.send-lifecycle-emails]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/send-lifecycle-emails/index.ts"
