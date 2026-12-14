@@ -62,3 +62,8 @@ entrypoint = "./functions/process-renewals/index.ts"
 # Specifies static files to be bundled with the function. Supports glob patterns.
 # For example, if you want to serve static HTML pages in your function:
 # static_files = [ "./functions/process-renewals/*.html" ]
+
+[functions.process-renewals-cashfree]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/process-renewals-cashfree/index.ts"
