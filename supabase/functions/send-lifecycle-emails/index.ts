@@ -53,7 +53,13 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 const SUPABASE_URL              = Deno.env.get("SUPABASE_URL")!;
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const RESEND_API_KEY            = Deno.env.get("RESEND_API_KEY")!;
-const APP_URL                   = Deno.env.get("APP_URL") ?? "https://www.medipostai.com";
+// .trim() and strip any trailing slash. The APP_URL secret was found on
+// 16 Dec with six trailing spaces, which produced links like
+// "https://www.medipostai.com%20%20%20%20%20%20/generate" — every button in
+// every lifecycle email led to a Google "invalid URL" warning page.
+const APP_URL = (Deno.env.get("APP_URL") ?? "https://www.medipostai.com")
+  .trim()
+  .replace(/\/+$/, "");
 // Reuse the sender the welcome email already uses. A second "from" address on
 // the same domain builds its own reputation from zero with the mail providers,
 // so everything Medipost sends should come from one address unless there is a

@@ -344,7 +344,15 @@ export const createCashfreeSubscription = createServerFn({ method: "POST" })
     const phoneRaw = (user.user_metadata?.phone as string | undefined) ?? "";
     const phone    = phoneRaw.replace(/\D/g, "").slice(-10) || "9999999999";
 
-    const appUrl = process.env.VITE_APP_URL ?? process.env.APP_URL ?? "https://www.medipostai.com";
+    // .trim() and strip trailing slashes before this value goes anywhere near
+    // a URL. On 16 Dec the APP_URL secret was found holding six trailing
+    // spaces, which turned links into "https://www.medipostai.com%20%20%20...".
+    // A malformed return_url here is sent to Cashfree at subscription creation
+    // and may be why the native checkout rejects the session while the desktop
+    // modal path — which never uses return_url — works.
+    const appUrl = (
+      process.env.VITE_APP_URL ?? process.env.APP_URL ?? "https://www.medipostai.com"
+    ).trim().replace(/\/+$/, "");
 
     // Mandate validity. Long-lived: the mandate should outlast the subscription,
     // and cancellation is explicit via cancelSubscription, never by expiry.
