@@ -328,6 +328,28 @@ function SubscriptionPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // On mobile the customer pays in the system browser and comes back to the
+  // app, which never sees the return URL. The webhook has already granted
+  // access server-side by then, so all this needs to do is re-read the
+  // subscription when the app regains focus — otherwise they return to a page
+  // still showing the old plan and reasonably conclude the payment failed.
+  useEffect(() => {
+    if (!userId) return;
+
+    const refresh = () => {
+      if (document.visibilityState === "visible") {
+        queryClient.invalidateQueries({ queryKey: ["subscription", userId] });
+      }
+    };
+
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [userId, queryClient]);
+
   // ───────────────────────────────────────────────────────────────────────────
 
   async function handleCancelSubscription() {
@@ -413,6 +435,40 @@ function SubscriptionPage() {
       //             activates them server-side, so the flow completes either
       //             way — they just need to return to the app and refresh.
       const isNative = Boolean((window as any).Capacitor?.isNativePlatform?.());
+
+      // ── Native: hand the whole checkout to the system browser ─────────────
+      //
+      // The Cashfree SDK cannot run inside a Capacitor WebView. Verified on a
+      // real Android device, 16 Dec, production: the SDK loads, the session is
+      // valid and 172 characters long, and subscriptionsCheckout() returns
+      // { redirect: true } — its documented "I can't open here, handing off to
+      // the system browser" signal. That handoff then loses the session, and
+      // Cashfree's page reports "subs_session_id is not present or is invalid".
+      //
+      // So we don't let the SDK run here at all. /pay runs it in a real
+      // browser, where it behaves exactly as it does on desktop.
+      //
+      // Activation does not depend on the customer coming back: the Cashfree
+      // webhook grants access server-side. The focus listener below just
+      // refreshes the view for someone who does return.
+      if (isNative) {
+        const payUrl =
+          `${window.location.origin}/pay` +
+          `?s=${encodeURIComponent(params.subscriptionSessionId)}` +
+          `&mode=${encodeURIComponent(params.mode)}`;
+
+        // "_system" tells Capacitor to use the device browser rather than the
+        // WebView. It falls back to a normal window.open elsewhere.
+        window.open(payUrl, "_system");
+
+        toast.info("Complete your payment in the browser", {
+          description: "Come back to the app afterwards — your plan activates automatically.",
+          duration: 8000,
+        });
+
+        setPaying(null);
+        return;
+      }
 
       // ── TEMPORARY DIAGNOSTIC — remove once the native checkout works ──────
       //
