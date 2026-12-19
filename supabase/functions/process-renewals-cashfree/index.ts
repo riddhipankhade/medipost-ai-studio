@@ -165,7 +165,7 @@ async function raiseCharge(sub: {
         payment_id:            paymentId,
         payment_type:          "CHARGE",
         payment_amount:        planInfo.amount,
-        payment_remarks:       `Monthly renewal — ${planInfo.productinfo}`,
+        payment_remarks:       `Monthly_renewal_${sub.plan}`.replace(/[^A-Za-z0-9._-]/g, "_"),
         payment_schedule_date: istIso(scheduleFor),
       }),
     });
