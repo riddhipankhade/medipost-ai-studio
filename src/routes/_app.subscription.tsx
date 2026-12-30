@@ -500,6 +500,12 @@ function SubscriptionPage() {
 
       diag("before subscriptionsCheckout");
 
+      // Tell GTM a checkout is opening (web path). GTM fires the Meta InitiateCheckout.
+      pushEvent("initiate_checkout", {
+        value:    startTrial ? 1 : 499,
+        currency: "INR",
+      });
+
       let result: any;
       try {
         result = await cashfree.subscriptionsCheckout({
