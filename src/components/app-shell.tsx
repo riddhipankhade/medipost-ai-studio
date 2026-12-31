@@ -7,8 +7,9 @@ import { ContactButton } from "@/components/contact-modal";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { useAuth } from "@/lib/auth-context";
-import { useSubscription, useIsPro } from "@/lib/use-subscription";
+import { useSubscription, useIsPro, useGrowthTrialEligible } from "@/lib/use-subscription";
 import { SupportChat } from "@/components/support-chat";
+import { PromoPopups } from "@/components/landing/promo-popups";
 
 const nav = [
   { to: "/dashboard",    label: "Dashboard",        icon: LayoutDashboard },
@@ -94,6 +95,10 @@ export function AppShell() {
   const { session, user, profile, loading, signOut } = useAuth();
   const { data: sub } = useSubscription(user?.id);
   const isPro = useIsPro(user?.id);
+  const trialEligible = useGrowthTrialEligible(user?.id);
+  // Show the ₹1-trial nudge only to signed-in users who aren't paying and
+  // haven't taken the trial yet. PromoPopups handles the 60s delay + once/day.
+  const canStartTrial = !isPro && trialEligible;
   const navigate = useNavigate();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -165,6 +170,9 @@ export function AppShell() {
       {/* Floating support chat. Inside the signed-in shell on purpose — the
           support-chat Edge Function needs the customer's session. */}
       <SupportChat />
+
+      {/* In-app ₹1-trial nudge: once/day, 60s after entering, until trial taken. */}
+      <PromoPopups enabled={canStartTrial} />
     </div>
   );
 }

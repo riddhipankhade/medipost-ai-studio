@@ -1,152 +1,90 @@
 // src/components/landing/promo-popups.tsx
 //
-// Two ₹1-offer popups for the landing page:
-//   1. On-open popup   — shows ~1.5s after first load
-//   2. 30-second popup — shows at 30s dwell IF the on-open one was dismissed
+// In-app ₹1-trial nudge for signed-in users who haven't started the trial yet.
 //
-// Rules baked in:
-//   - Never shows for a logged-in user (best-effort supabase session check).
-//   - Shows at most once each per browser session (sessionStorage, try/caught).
-//   - Fully dismissable: X button, backdrop click, or Esc.
-//   - Mobile-safe: centered card, never covers the whole viewport.
-//   - Tracking: pushes `popup_view` / `popup_cta_click` to dataLayer.
-//     (The CTA routes to /register, where the existing `sign_up` pixel event fires —
-//      so we deliberately do NOT fire a Meta standard event from here.)
+// Behaviour (all handled here; eligibility is decided by the parent via `enabled`):
+//   - Shows only when `enabled` is true — AppShell passes
+//     `!isPro && useGrowthTrialEligible(userId)`, so it never shows to a paying
+//     user or to anyone who has already taken the trial.
+//   - Fires ~60 seconds after the user is in the app.
+//   - At most once per calendar day (localStorage date stamp, survives reloads
+//     and new sessions; resets the next day).
+//   - Dismissable: X, backdrop click, or Esc. CTA routes to /subscription.
 //
-// Integration (in the landing route, e.g. src/routes/index.tsx):
-//   import { PromoPopups } from "@/components/landing/promo-popups";
-//   ...then render <PromoPopups /> once, anywhere inside the page.
+// Mount once in AppShell:
+//   const trialEligible = useGrowthTrialEligible(user?.id);
+//   const canStartTrial = !isPro && trialEligible;
+//   ...
+//   <PromoPopups enabled={canStartTrial} />
 
 import { useEffect, useState } from "react";
 import { Link } from "@tanstack/react-router";
 import { Button } from "@/components/ui/button";
-import { supabase } from "@/lib/supabase";
 import { Sparkles, X } from "lucide-react";
 
-const SEEN_OPEN = "_mp_popup_open_seen";
-const SEEN_DWELL = "_mp_popup_dwell_seen";
-const OPEN_DELAY_MS = 1500;
-const DWELL_DELAY_MS = 30_000;
+const LAST_SHOWN_KEY = "_mp_trial_nudge_last"; // stores "YYYY-MM-DD"
+const DELAY_MS = 60_000; // one minute after entering the app
 
-function ss(key: string): string | null {
+function today(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+function getLastShown(): string | null {
   try {
-    return sessionStorage.getItem(key);
+    return localStorage.getItem(LAST_SHOWN_KEY);
   } catch {
     return null;
   }
 }
-function ssSet(key: string, val: string) {
+function markShownToday() {
   try {
-    sessionStorage.setItem(key, val);
+    localStorage.setItem(LAST_SHOWN_KEY, today());
   } catch {
-    /* private mode / storage disabled — just skip the guard */
+    /* storage blocked — the popup simply won't be day-capped */
   }
 }
-function track(event: string, params: Record<string, unknown> = {}) {
+function track(event: string) {
   try {
     (window as any).dataLayer = (window as any).dataLayer || [];
-    (window as any).dataLayer.push({ event, ...params });
+    (window as any).dataLayer.push({ event });
   } catch {
-    /* tracking must never break the page */
+    /* tracking must never break the app */
   }
 }
 
-type Which = "on_open" | "dwell_30s" | null;
+export function PromoPopups({ enabled = false }: { enabled?: boolean }) {
+  const [open, setOpen] = useState(false);
 
-export function PromoPopups() {
-  const [active, setActive] = useState<Which>(null);
-  const [allowed, setAllowed] = useState(false); // true only once we know user is logged OUT
-
-  // Only run for logged-out visitors.
+  // Start the 60s timer once the user is confirmed eligible.
   useEffect(() => {
-    let cancelled = false;
-    supabase.auth
-      .getSession()
-      .then(({ data }) => {
-        if (!cancelled && !data.session) setAllowed(true);
-      })
-      .catch(() => {
-        // If the check fails, fail safe: don't show popups.
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  // On-open popup after a short delay.
-  useEffect(() => {
-    if (!allowed) return;
-    if (ss(SEEN_OPEN)) return;
+    if (!enabled) return;
+    if (getLastShown() === today()) return; // already nudged today
     const t = setTimeout(() => {
-      setActive((cur) => (cur === null ? "on_open" : cur));
-    }, OPEN_DELAY_MS);
+      if (getLastShown() === today()) return; // re-check at fire time
+      markShownToday();
+      setOpen(true);
+    }, DELAY_MS);
     return () => clearTimeout(t);
-  }, [allowed]);
+  }, [enabled]);
 
-  // 30-second dwell popup — only if the on-open one was already dismissed.
+  // View tracking + Esc-to-close while open.
   useEffect(() => {
-    if (!allowed) return;
-    if (ss(SEEN_DWELL)) return;
-    const t = setTimeout(() => {
-      if (!ss(SEEN_OPEN)) return; // on-open hasn't been dealt with yet; don't stack
-      setActive((cur) => (cur === null ? "dwell_30s" : cur));
-    }, DWELL_DELAY_MS);
-    return () => clearTimeout(t);
-  }, [allowed]);
-
-  // Fire a view event when a popup becomes visible.
-  useEffect(() => {
-    if (active) track("popup_view", { popup: active });
-  }, [active]);
-
-  // Esc to close.
-  useEffect(() => {
-    if (!active) return;
+    if (!open) return;
+    track("trial_nudge_view");
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") dismiss();
+      if (e.key === "Escape") setOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active]);
+  }, [open]);
 
-  function dismiss() {
-    if (active === "on_open") ssSet(SEEN_OPEN, "1");
-    if (active === "dwell_30s") ssSet(SEEN_DWELL, "1");
-    setActive(null);
-  }
-
-  function onCta() {
-    track("popup_cta_click", { popup: active });
-    // Mark both seen so it doesn't pop again this session.
-    ssSet(SEEN_OPEN, "1");
-    ssSet(SEEN_DWELL, "1");
-    setActive(null);
-  }
-
-  if (!active) return null;
-
-  const copy =
-    active === "on_open"
-      ? {
-          heading: "Start today for ₹1",
-          body: "Create your first branded patient-education post with full access for 7 days. Pay ₹1 now, ₹499/month after. Cancel anytime.",
-          cta: "Start for ₹1",
-          dismiss: "Maybe later",
-        }
-      : {
-          heading: "Still deciding?",
-          body: "See how your clinic's first post looks before you commit. ₹1 gets you full access for a week.",
-          cta: "Show me — ₹1",
-          dismiss: "No thanks",
-        };
+  if (!open) return null;
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={copy.heading}
-      onClick={dismiss}
+      aria-label="Start your ₹1 trial"
+      onClick={() => setOpen(false)}
       className="fixed inset-0 z-[100] flex items-end justify-center bg-black/40 p-4 backdrop-blur-sm sm:items-center"
     >
       <div
@@ -155,28 +93,39 @@ export function PromoPopups() {
       >
         <button
           type="button"
-          onClick={dismiss}
+          onClick={() => setOpen(false)}
           aria-label="Close"
           className="absolute right-3 top-3 rounded-full p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
         >
           <X className="h-4 w-4" />
         </button>
 
-        <h2 className="pr-6 text-xl font-semibold tracking-tight">{copy.heading}</h2>
-        <p className="mt-2 text-[15px] leading-relaxed text-muted-foreground">{copy.body}</p>
+        <h2 className="pr-6 text-xl font-semibold tracking-tight">Unlock everything for ₹1</h2>
+        <p className="mt-2 text-[15px] leading-relaxed text-muted-foreground">
+          Start your 7-day Growth trial for just ₹1 — all templates, unlimited posts, and no
+          watermark. ₹499/month after, cancel anytime before it renews.
+        </p>
 
         <div className="mt-5 flex flex-col gap-2">
-          <Button size="lg" asChild className="w-full gap-2" onClick={onCta}>
-            <Link to="/register">
-              <Sparkles className="h-4 w-4" /> {copy.cta}
+          <Button
+            size="lg"
+            asChild
+            className="w-full gap-2"
+            onClick={() => {
+              track("trial_nudge_cta");
+              setOpen(false);
+            }}
+          >
+            <Link to="/subscription">
+              <Sparkles className="h-4 w-4" /> Start for ₹1
             </Link>
           </Button>
           <button
             type="button"
-            onClick={dismiss}
+            onClick={() => setOpen(false)}
             className="text-sm text-muted-foreground transition-colors hover:text-foreground"
           >
-            {copy.dismiss}
+            Maybe later
           </button>
         </div>
 

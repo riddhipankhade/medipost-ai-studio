@@ -19,7 +19,6 @@ import { Sparkles, Check, Palette, History, Zap, Crown, Building2 } from "lucide
 import { SpotlightCard } from "@/components/landing/spotlight-card";
 import { ShineSweep, GlowHalo } from "@/components/landing/shine-sweep";
 import { ContactSection } from "@/components/landing/ContactSection";
-import { PromoPopups } from "@/components/landing/promo-popups";
 
 export const Route = createFileRoute("/")({
   head: () => ({
@@ -266,8 +265,6 @@ function Landing() {
           </div>
         </div>
       </footer>
-
-      <PromoPopups />
     </div>
   );
 }
