@@ -461,6 +461,64 @@ function mandateIsActive(subscription: any): boolean {
   return String(subscription?.subscription_status ?? "").toUpperCase() === "ACTIVE";
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Meta Conversions API — server-side StartTrial / Purchase
+//
+// The browser cannot fire these reliably: UPI AutoPay confirms after the ~30s
+// client window, so the dataLayer push usually never happens and Meta sees no
+// StartTrial / Purchase. They are therefore sent from the server, from the one
+// place a payment is known to have truly succeeded (applyActivation, below).
+// Every call is wrapped so a tracking failure can NEVER affect activation.
+// Requires the Vercel env var META_CAPI_TOKEN.
+// ─────────────────────────────────────────────────────────────────────────────
+const META_PIXEL_ID = "935367629413770";
+
+async function sha256Hex(input: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function sendMetaEvent(opts: {
+  eventName: "StartTrial" | "Purchase";
+  eventId:   string;
+  email?:    string | null;
+  value:     number;
+}): Promise<void> {
+  const token = process.env.META_CAPI_TOKEN;
+  if (!token) {
+    console.warn(`[meta-capi] META_CAPI_TOKEN not set — skipping ${opts.eventName}`);
+    return;
+  }
+  try {
+    const user_data: Record<string, unknown> = {};
+    if (opts.email) user_data.em = [await sha256Hex(opts.email.trim().toLowerCase())];
+
+    const body = {
+      data: [{
+        event_name:       opts.eventName,
+        event_time:       Math.floor(Date.now() / 1000),
+        action_source:    "website",
+        event_id:         opts.eventId,
+        event_source_url: "https://www.medipostai.com/subscription",
+        user_data,
+        custom_data:      { value: opts.value, currency: "INR" },
+      }],
+    };
+
+    const res = await fetch(
+      `https://graph.facebook.com/v21.0/${META_PIXEL_ID}/events?access_token=${encodeURIComponent(token)}`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+    );
+    if (!res.ok) {
+      console.error(`[meta-capi] ${opts.eventName} failed: ${res.status} ${await res.text()}`);
+    } else {
+      console.log(`[meta-capi] sent ${opts.eventName} value=${opts.value} id=${opts.eventId}`);
+    }
+  } catch (e: any) {
+    console.error(`[meta-capi] ${opts.eventName} error:`, e?.message ?? e);
+  }
+}
+
 /**
  * Writes the activation to the database.
  *
@@ -583,6 +641,20 @@ async function applyActivation(args: {
     `${grantTrial ? " (trial)" : ""} — mandate ${active ? "ACTIVE" : "PENDING"} — ` +
     `payment ${paymentRef}`
   );
+
+  // Meta Conversions API — server-side, reliable. Runs only on a genuine
+  // first-time activation (this path is idempotent), so each event fires once.
+  // Awaited but fully wrapped: a tracking failure cannot fail activation.
+  const metaEmail = subscription?.customer_details?.customer_email ?? null;
+  if (grantTrial) {
+    await sendMetaEvent({ eventName: "StartTrial", eventId: `${subscriptionId}:start_trial`, email: metaEmail, value: 1 });
+  }
+  await sendMetaEvent({
+    eventName: "Purchase",
+    eventId:   `${subscriptionId}:purchase`,
+    email:     metaEmail,
+    value:     grantTrial ? 1 : plan.amount, // ₹1 for the trial mandate, plan price for a direct buy
+  });
 
   return { handled: "activated" };
 }
