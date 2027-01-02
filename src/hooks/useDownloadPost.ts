@@ -1,4 +1,5 @@
 import { useRef, useCallback } from "react";
+import { Capacitor } from "@capacitor/core";
 import { isExportableNode } from "@/lib/export-filter";
 
 /**
@@ -35,6 +36,33 @@ export function useDownloadPost(doctorName: string) {
         filter: isExportableNode,
       });
 
+      // Native (Capacitor WebView): a browser <a download> click goes nowhere
+      // visible in the gallery. Instead write the PNG to a file and open the
+      // native share sheet, where the user can save to Photos or send straight
+      // to WhatsApp / Instagram.
+      if (Capacitor.isNativePlatform()) {
+        try {
+          const { Filesystem, Directory } = await import("@capacitor/filesystem");
+          const { Share } = await import("@capacitor/share");
+          const base64 = dataUrl.split(",")[1];
+          const written = await Filesystem.writeFile({
+            path: filename,
+            data: base64,
+            directory: Directory.Cache,
+          });
+          await Share.share({
+            title: "Medipost post",
+            files: [written.uri],
+            dialogTitle: "Save or share your post",
+          });
+        } catch (nativeErr) {
+          // User dismissing the share sheet throws here — not a real failure.
+          console.warn("[useDownloadPost] native share dismissed/failed:", nativeErr);
+        }
+        return;
+      }
+
+      // Web: normal browser download.
       const link = document.createElement("a");
       link.download = filename;
       link.href = dataUrl;

@@ -457,9 +457,13 @@ function SubscriptionPage() {
           `?s=${encodeURIComponent(params.subscriptionSessionId)}` +
           `&mode=${encodeURIComponent(params.mode)}`;
 
-        // "_system" tells Capacitor to use the device browser rather than the
-        // WebView. It falls back to a normal window.open elsewhere.
-        window.open(payUrl, "_system");
+        // Open /pay in a real browser (Custom Tab) via @capacitor/browser.
+        // window.open(url, "_system") is a Cordova convention Capacitor does not
+        // honour, so the handoff silently failed and the SDK broke in the
+        // WebView. Browser.open runs /pay in a proper browser where the Cashfree
+        // SDK works exactly as it does on desktop.
+        const { Browser } = await import("@capacitor/browser");
+        await Browser.open({ url: payUrl });
 
         toast.info("Complete your payment in the browser", {
           description: "Come back to the app afterwards — your plan activates automatically.",
